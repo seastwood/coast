@@ -154,3 +154,7 @@ Running unbundled, macOS asks for the permissions for your terminal instead of C
 ## License
 
 [MIT](LICENSE) © 2026 Seth Eastwood
+
+## Credits
+
+Trackpad haptics originally prototyped in [coast-haptics](https://github.com/igotnolegs/coast-haptics) by [@igotnolegs](https://github.com/igotnolegs).
