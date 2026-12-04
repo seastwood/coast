@@ -86,7 +86,7 @@ Click the menu bar icon:
 | **Haptics ▸ Detent density** | Slider: how far the cursor travels between detents, from Coarse to Fine. |
 | **Haptics ▸ Click style** | What each detent is made of: *Push* (a smooth, silent bump of the glass; default) or *Tone* (the coast-haptics fork's original click, a short tone whose pitch and strength rise with speed). |
 | **Haptics ▸ Detent curve** | How detent spacing follows speed: *Linear* (constant), *Momentum* (wide when fast, tightening as it slows; default) or *Fine Tail* (dense ticks just before it stops). |
-| **Haptics ▸ Play haptics** | Choose which motions play haptics: while the cursor glides, while your finger moves it, while scrolling, the thud when you catch a glide or scroll, and the bump when a glide hits a screen edge. |
+| **Haptics ▸ Play haptics** | Choose which motions play haptics: while the cursor glides, while your finger moves it, while scrolling, the thud when you catch a glide or scroll, and the bump when a glide hits a screen edge. With the edge bump off, the detents roll on past the edge like a trackball's ball, slowing naturally, and can still be caught. |
 | **Haptics ▸ Bump strength** | Slider: how hard the thud is when you stop a glide or scroll with a finger or a glide hits a screen edge, from Light to Strong, separate from the detents' strength. |
 
 Your choices are saved to `~/.coast.json` and restored on launch.

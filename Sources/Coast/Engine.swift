@@ -382,6 +382,11 @@ final class Engine {
         let haptics = settings.haptics && settings.hapticGlide
         let catchable = settings.haptics && settings.hapticThud   // track speed for the catch thud
         let edgeBumps = settings.haptics && settings.hapticEdge
+        // A trackball has no edges. With the edge bump off, the haptics follow the ball, which rolls
+        // on and slows naturally after the cursor stops at an edge (and can still be caught); with it
+        // on, the ball hits the wall and stops with the bump.
+        let rollsOn = settings.haptics && !settings.hapticEdge && (haptics || catchable)
+        var bvx = startVX, bvy = startVY  // the ball's velocity: like vx/vy, but edges never stop it
         var bumped = false
         let screens = Self.screenRects()
         let detentCurve = settings.hapticCurve, detentStep = settings.hapticStepPx
@@ -416,7 +421,9 @@ final class Engine {
                 }
                 seen = cur
             }
-            if hypot(vx, vy) < Tune.minSpeed { break }
+            let cursorMoving = hypot(vx, vy) >= Tune.minSpeed
+            let ballRolling = rollsOn && hypot(bvx, bvy) >= Tune.minSpeed
+            if !cursorMoving && !ballRolling { break }
             // Deltas are integer event fields; carry the fraction so a slow tail still trickles out.
             let fx = vx * frames + carryX, fy = vy * frames + carryY
             let dx = fx.rounded(), dy = fy.rounded()
@@ -445,8 +452,8 @@ final class Engine {
                 }
                 x = nx; y = ny
             }
-            postMove(x: x, y: y, dx: Int64(dx), dy: Int64(dy))
-            let speed = hypot(vx, vy) / Tune.frameDT   // px/s
+            if cursorMoving { postMove(x: x, y: y, dx: Int64(dx), dy: Int64(dy)) }
+            let speed = (rollsOn ? hypot(bvx, bvy) : hypot(vx, vy)) / Tune.frameDT   // px/s, for haptics
             if catchable { locked { coastSpeed = speed } }
             if haptics {
                 // Detents roll by like a trackball's: one per stretch of glide, spaced by the curve.
@@ -461,6 +468,7 @@ final class Engine {
             }
             let decay = pow(settings.friction, frames)
             vx *= decay; vy *= decay
+            bvx *= decay; bvy *= decay
             if sleep(until: deadline) { break }
             let now = Clock.now()
             // Cap catch-up so a stall loses a little distance instead of one violent jump-frame.
