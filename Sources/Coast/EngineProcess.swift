@@ -13,7 +13,11 @@ import AppKit
 // stays instant too. It inherits Coast's Accessibility and Input Monitoring permissions as its child.
 //
 // The app sends one line per change on the engine's stdin: "enabled 0|1", "friction <x>",
-// "minspeed <x>". The engine answers "ready 1" (input OK) or "ready 0" (no input permission) once.
+// "minspeed <x>", "haptics 0|1", "hapticstrength <x>", "hapticstep <x>", "hapticcurve <name>",
+// "haptictone <x>", "hapticglide|hapticdrag|hapticscroll|hapticthud|hapticedge 0|1", "catchstrength <x>",
+// "hapticstyle push|tone", and
+// the bare commands "previewhaptic" / "previewcurve" / "previewthud". The engine answers "ready 1" (input OK) or
+// "ready 0" (no input permission) once, then "haptics 1|0" (whether a trackpad can play haptics).
 // It exits when its stdin closes, so it never outlives the app.
 
 /// Engine process entry point. Never returns.
@@ -27,18 +31,34 @@ func runEngineProcess() -> Never {
     let ok = Engine.shared.start()
     log("engine process \(getpid()) started (parent \(getppid()))")
     print(ok ? "ready 1" : "ready 0")
+    print("haptics \(Engine.shared.multitouch.actuatorCount > 0 ? 1 : 0)")
     fflush(stdout)
 
     let reader = Thread {
         while let line = readLine() {
             let parts = line.split(separator: " ")
-            guard parts.count == 2 else { continue }
-            let value = String(parts[1])
+            guard let cmd = parts.first.map(String.init), parts.count <= 2 else { continue }
+            let value = parts.count == 2 ? String(parts[1]) : ""
             DispatchQueue.main.async {
-                switch parts[0] {
+                switch cmd {
                 case "enabled": Engine.shared.setEnabled(value == "1")
                 case "friction": if let v = Double(value) { Settings.shared.friction = v }
                 case "minspeed": if let v = Double(value) { Settings.shared.minLaunchSpeed = v }
+                case "haptics": Settings.shared.haptics = value == "1"
+                case "hapticstrength": if let v = Double(value) { Settings.shared.hapticStrength = v }
+                case "hapticstep": if let v = Double(value) { Settings.shared.hapticStepPx = v }
+                case "hapticglide": Settings.shared.hapticGlide = value == "1"
+                case "hapticdrag": Settings.shared.hapticDrag = value == "1"
+                case "hapticscroll": Settings.shared.hapticScroll = value == "1"
+                case "hapticthud": Settings.shared.hapticThud = value == "1"
+                case "hapticedge": Settings.shared.hapticEdge = value == "1"
+                case "haptictone": if let v = Double(value) { Settings.shared.hapticTone = v }
+                case "hapticcurve": if let c = DetentCurve(rawValue: value) { Settings.shared.hapticCurve = c }
+                case "hapticstyle": if let st = DetentStyle(rawValue: value) { Settings.shared.hapticStyle = st }
+                case "catchstrength": if let v = Double(value) { Settings.shared.catchStrength = v }
+                case "previewthud": Engine.shared.multitouch.previewThud()
+                case "previewhaptic": Engine.shared.multitouch.preview()
+                case "previewcurve": Engine.shared.multitouch.previewCurve()
                 default: break
                 }
             }
@@ -57,6 +77,8 @@ func runEngineProcess() -> Never {
 final class EngineHost {
     /// Called on the main thread with the engine's input permission state.
     var onStatus: ((Bool) -> Void)?
+    /// Called on the main thread with whether any trackpad can play haptics.
+    var onHaptics: ((Bool) -> Void)?
     private var process: Process?
     private var input: FileHandle?
     private var stopping = false
@@ -81,6 +103,9 @@ final class EngineHost {
                 if line == "ready 1" || line == "ready 0" {
                     let ok = line == "ready 1"
                     DispatchQueue.main.async { self?.onStatus?(ok) }
+                } else if line == "haptics 1" || line == "haptics 0" {
+                    let ok = line == "haptics 1"
+                    DispatchQueue.main.async { self?.onHaptics?(ok) }
                 } else {
                     print(line)   // the engine's own console messages
                 }
@@ -119,7 +144,28 @@ final class EngineHost {
         send("enabled \(s.enabled ? 1 : 0)")
         send("friction \(s.friction)")
         send("minspeed \(s.minLaunchSpeed)")
+        send("haptics \(s.haptics ? 1 : 0)")
+        send("hapticstrength \(s.hapticStrength)")
+        send("hapticstep \(s.hapticStepPx)")
+        send("hapticcurve \(s.hapticCurve.rawValue)")
+        send("haptictone \(s.hapticTone)")
+        send("hapticglide \(s.hapticGlide ? 1 : 0)")
+        send("hapticdrag \(s.hapticDrag ? 1 : 0)")
+        send("hapticscroll \(s.hapticScroll ? 1 : 0)")
+        send("hapticthud \(s.hapticThud ? 1 : 0)")
+        send("hapticedge \(s.hapticEdge ? 1 : 0)")
+        send("catchstrength \(s.catchStrength)")
+        send("hapticstyle \(s.hapticStyle.rawValue)")
     }
+
+    /// Plays one sample detent (while a haptics slider moves).
+    func previewHaptic() { send("previewhaptic") }
+
+    /// Plays a sample catch thud.
+    func previewThud() { send("previewthud") }
+
+    /// Plays a short slowing glide's detents with the selected curve.
+    func previewCurve() { send("previewcurve") }
 
     private func send(_ line: String) {
         // The throwing write: the old one raises an exception if the engine has just died.

@@ -41,6 +41,7 @@ app.setActivationPolicy(.accessory)   // menu bar only, no Dock icon
 let engine = EngineHost()
 let menuBar = MenuBar(engine: engine)
 engine.onStatus = { menuBar.setInputOK($0) }
+engine.onHaptics = { menuBar.setHapticsSupported($0) }
 engine.start()
 
 let updates = UpdateChecker { version, page in menuBar.showUpdate(version: version, url: page) }

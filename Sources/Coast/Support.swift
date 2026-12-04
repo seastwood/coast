@@ -27,6 +27,28 @@ enum Tune {
     static let captureMinDelta = 1.0    // px/frame: delta motion below this never reads as "captured"
     static let capturePosRatio = 0.25   // captured = on-screen motion under this fraction of the delta motion
     static let syntheticTag: Int64 = 0x7242B411  // stamped on our own posted moves so the tap ignores them
+    // Haptics (optional, off by default; Force Touch trackpads only)
+    static let hapticStepPx = 180.0         // default glide distance between detent clicks
+    static let hapticDragStep = 1.33        // under the finger, detents are this much farther apart ...
+    static let hapticDragGain: Float = 0.45 // ... and this much softer
+    static let hapticScrollStep = 0.75      // scroll detents sit this much closer than glide detents
+    static let hapticToneMS = 3.8           // tone-style detent length (the coast-haptics original)
+    static let hapticIdleClose = 1.5        // close the Taptic Engine after this long without detents (s)
+    static let hapticMinInterval = 0.025    // never two detents closer than this (s), nor closer than twice the
+                                            // push's own length: back-to-back pushes blur into a grinding buzz
+    static let hapticHoldMargin = 1.12      // sources hold a due detent until this x the gap has passed, so fast
+                                            // motion settles into an even beat instead of uneven dropped clicks
+    static let hapticDetentAmplitude = 3.0  // detent push: Gaussian amplitude (a Force Touch click is ~20) at 6 ms;
+                                            // the Tone slider sets the length, 16 ms (Soft) to 6 ms (Crisp)
+    static let hapticMaxLevel = 2.0         // strength x gain is capped here (Strong is 1.35)
+    static let hapticThudAmplitude = 24.0   // catch thud: its own push, apart from Tone: amplitude at Catch
+                                            // strength 1 on a fast catch (max 2 gives 48, a firm Force Touch click) ...
+    static let hapticThudMS = 8.0           // ... over 8 ms (a long, soft push gets lost) ...
+    static let hapticThudDelay = 0.035      // ... played this long after the finger lands (s): at the very
+                                            // instant of contact the landing itself masks it
+    static let hapticFullSpeed = 3500.0     // px/s at which the detent curves reach their widest spacing
+    static let hapticScrollPause = 0.12     // a scroll gap this long starts a fresh detent count (s)
+    static let hapticCatchWindow = 0.06     // an inertial scroll event this recent can be caught (s)
 }
 
 let appName = "Coast"
@@ -88,6 +110,89 @@ final class Signal {
     }
 }
 
+// MARK: - Detent curve
+
+/// How the distance between haptic detents responds to glide or scroll speed.
+enum DetentCurve: String, CaseIterable {
+    case linear = "linear"
+    case momentum = "momentum"
+    case fineTail = "fine_tail"
+
+    var title: String {
+        switch self {
+        case .linear:   return "Linear (Crisp)"
+        case .momentum: return "Momentum (Weighted)"
+        case .fineTail: return "Fine Tail (Progressive)"
+        }
+    }
+
+    /// Detent spacing in px for the current speed (px/s).
+    func effectiveStep(_ baseStep: Double, speedPxPerSec: Double) -> Double {
+        let norm = min(max(speedPxPerSec / Tune.hapticFullSpeed, 0), 1)
+        switch self {
+        case .linear:   return baseStep                                  // the same spacing at any speed
+        case .momentum: return baseStep * (1 + norm * 1.15)              // wide when fast, tightening as it slows
+        case .fineTail: return baseStep * (0.65 + norm * norm * 1.65)    // smooth when fast, dense right before it stops
+        }
+    }
+}
+
+// MARK: - Click style
+
+/// What each detent is made of.
+enum DetentStyle: String, CaseIterable {
+    /// A smooth push of the glass (Coast's own): felt as a notch, silent.
+    case push = "push"
+    /// The coast-haptics fork's original click: a short tone whose pitch and strength rise with speed.
+    case tone = "tone"
+
+    var title: String {
+        switch self {
+        case .push: return "Push (smooth)"
+        case .tone: return "Tone (coast-haptics original)"
+        }
+    }
+}
+
+// MARK: - Haptic feel presets
+
+/// Starting points for people who don't know what they want yet. Each sets strength, tone, density
+/// and curve together; any slider moved afterwards makes the setup custom.
+enum HapticPreset: String, CaseIterable {
+    case rollingBall, balanced, notchedWheel, subtle, classic
+
+    var title: String {
+        switch self {
+        case .rollingBall:  return "Rolling Ball"
+        case .balanced:     return "Balanced"
+        case .notchedWheel: return "Notched Wheel"
+        case .subtle:       return "Subtle"
+        case .classic:      return "Classic (coast-haptics)"
+        }
+    }
+
+    /// click style, strength (multiplier), tone (0...1; push style only), detent spacing (px), curve
+    var values: (style: DetentStyle, strength: Double, tone: Double, stepPx: Double, curve: DetentCurve) {
+        switch self {
+        case .rollingBall:  return (.push, 0.60, 0.25, 40, .linear)     // faint, round, closely spaced: ball texture
+        case .balanced:     return (.push, 1.00, 1.00, Tune.hapticStepPx, .momentum)  // the defaults
+        case .notchedWheel: return (.push, 1.15, 1.00, 180, .linear)    // firm, crisp, evenly spaced notches
+        case .subtle:       return (.push, 0.35, 0.50, 90, .fineTail)   // barely there, gathering as it stops
+        case .classic:      return (.tone, 1.00, 1.00, 180, .momentum)  // the fork's own defaults
+        }
+    }
+
+    /// The preset the current settings match, if any. Tone only matters in push style.
+    static func matching(_ s: Settings) -> HapticPreset? {
+        allCases.first { p in
+            let v = p.values
+            return s.hapticStyle == v.style && abs(s.hapticStrength - v.strength) < 0.02
+                && (v.style == .tone || abs(s.hapticTone - v.tone) < 0.02)
+                && abs(s.hapticStepPx - v.stepPx) < 2 && s.hapticCurve == v.curve
+        }
+    }
+}
+
 // MARK: - Settings
 
 /// User-editable settings, changed from the menu bar and persisted to ~/.coast.json.
@@ -105,6 +210,24 @@ final class Settings {
     // The old presets sit at about 15% (Low, 14), 40% (Medium, 8) and 70% (High, 4).
     static func minLaunchSpeed(slider t: Double) -> Double { 20 * pow(0.1, t) }
     static func slider(minLaunchSpeed s: Double) -> Double { min(max(log10(max(s, 0.01) / 20) / -1, 0), 1) }
+    // Haptic strength: a 0.15 (Light) to 1.35 (Strong) multiplier.
+    static func hapticStrength(slider t: Double) -> Double { 0.15 + 1.20 * min(max(t, 0), 1) }
+    static func slider(hapticStrength s: Double) -> Double { min(max((s - 0.15) / 1.20, 0), 1) }
+    // Detent density: glide distance between detents, from 200 px (Coarse) to 18 px (Fine).
+    static func hapticStepPx(slider t: Double) -> Double { 200 - 182 * min(max(t, 0), 1) }
+    static func slider(hapticStepPx px: Double) -> Double { min(max((200 - px) / 182, 0), 1) }
+    // Tone: the detent push's length, from 16 ms (Soft, round) to 6 ms (Crisp). The setting is the
+    // slider position itself. 6 ms is the length Apple's own clicks use and the shortest that stays
+    // silent: shorter pushes make the glass tick audibly, a high-pitched click on top of the bump.
+    // Catch strength: the stop-the-ball thud's own multiplier, from 0.25 (Light) to 2.0 (Strong).
+    static func catchStrength(slider t: Double) -> Double { 0.25 + 1.75 * min(max(t, 0), 1) }
+    static func slider(catchStrength s: Double) -> Double { min(max((s - 0.25) / 1.75, 0), 1) }
+    static func hapticPushMS(tone t: Double) -> Double { 16 - 10 * min(max(t, 0), 1) }
+    /// The closest two detents may sit, for the current click style and Tone (s).
+    var hapticGap: Double {
+        let ms = hapticStyle == .tone ? Tune.hapticToneMS : Settings.hapticPushMS(tone: hapticTone)
+        return max(Tune.hapticMinInterval, 2 * ms / 1000)
+    }
 
     private let path = NSHomeDirectory() + "/.coast.json"
     // Older config filenames, read once if the current one is missing so settings carry over.
@@ -114,8 +237,35 @@ final class Settings {
     // Defaults: Glide 60% (friction ~0.950) and Flick sensitivity 70% (~4 px/frame), chosen in testing.
     private var _friction = Settings.friction(slider: 0.60)          // velocity *= this every frame
     private var _minLaunchSpeed = Settings.minLaunchSpeed(slider: 0.70)  // slower flicks don't coast (px/frame)
+    // Haptics are opt-in: off until turned on from the menu.
+    private var _haptics = false
+    private var _hapticStrength = 1.0
+    private var _hapticStepPx = Tune.hapticStepPx
+    private var _hapticCurve: DetentCurve = .momentum
+    private var _hapticTone = 1.0
+    private var _catchStrength = 1.0
+    private var _hapticStyle: DetentStyle = .push
+    // Which motions play haptics, each on its own switch.
+    private var _hapticGlide = true, _hapticDrag = true, _hapticScroll = true, _hapticThud = true, _hapticEdge = true
 
     var enabled: Bool { get { read { _enabled } } set { write { _enabled = newValue } } }
+    var haptics: Bool { get { read { _haptics } } set { write { _haptics = newValue } } }
+    // Numbers are range-checked on read, so a hand-edited or damaged ~/.coast.json can't, say, make
+    // the detent spacing zero (NaN arithmetic, then a buzz at the fastest rate).
+    var hapticStrength: Double { get { read { Self.clamp(_hapticStrength, 0, Tune.hapticMaxLevel, 1.0) } } set { write { _hapticStrength = newValue } } }
+    var hapticStepPx: Double { get { read { Self.clamp(_hapticStepPx, 10, 400, Tune.hapticStepPx) } } set { write { _hapticStepPx = newValue } } }
+    var hapticGlide: Bool { get { read { _hapticGlide } } set { write { _hapticGlide = newValue } } }
+    var hapticDrag: Bool { get { read { _hapticDrag } } set { write { _hapticDrag = newValue } } }
+    var hapticScroll: Bool { get { read { _hapticScroll } } set { write { _hapticScroll = newValue } } }
+    var hapticThud: Bool { get { read { _hapticThud } } set { write { _hapticThud = newValue } } }
+    var hapticEdge: Bool { get { read { _hapticEdge } } set { write { _hapticEdge = newValue } } }
+    var hapticStyle: DetentStyle { get { read { _hapticStyle } } set { write { _hapticStyle = newValue } } }
+    var catchStrength: Double { get { read { Self.clamp(_catchStrength, 0, 2, 1.0) } } set { write { _catchStrength = newValue } } }
+    var hapticTone: Double { get { read { Self.clamp(_hapticTone, 0, 1, 1.0) } } set { write { _hapticTone = newValue } } }
+    private static func clamp(_ v: Double, _ lo: Double, _ hi: Double, _ fallback: Double) -> Double {
+        v.isFinite ? min(max(v, lo), hi) : fallback
+    }
+    var hapticCurve: DetentCurve { get { read { _hapticCurve } } set { write { _hapticCurve = newValue } } }
     var friction: Double { get { read { _friction } } set { write { _friction = newValue } } }
     var minLaunchSpeed: Double { get { read { _minLaunchSpeed } } set { write { _minLaunchSpeed = newValue } } }
 
@@ -130,6 +280,18 @@ final class Settings {
             if let v = dict["enabled"] as? Bool { _enabled = v }
             if let v = (dict["friction"] as? NSNumber)?.doubleValue { _friction = v }
             if let v = (dict["min_launch_speed"] as? NSNumber)?.doubleValue { _minLaunchSpeed = v }
+            if let v = dict["haptics"] as? Bool { _haptics = v }
+            if let v = (dict["haptic_strength"] as? NSNumber)?.doubleValue { _hapticStrength = v }
+            if let v = (dict["haptic_step_px"] as? NSNumber)?.doubleValue { _hapticStepPx = v }
+            if let v = (dict["haptic_tone"] as? NSNumber)?.doubleValue { _hapticTone = v }
+            if let v = (dict["catch_strength"] as? NSNumber)?.doubleValue { _catchStrength = v }
+            if let v = dict["haptic_style"] as? String, let st = DetentStyle(rawValue: v) { _hapticStyle = st }
+            if let v = dict["haptic_glide"] as? Bool { _hapticGlide = v }
+            if let v = dict["haptic_drag"] as? Bool { _hapticDrag = v }
+            if let v = dict["haptic_scroll"] as? Bool { _hapticScroll = v }
+            if let v = dict["haptic_thud"] as? Bool { _hapticThud = v }
+            if let v = dict["haptic_edge"] as? Bool { _hapticEdge = v }
+            if let v = dict["haptic_curve"] as? String, let c = DetentCurve(rawValue: v) { _hapticCurve = c }
             lock.unlock()
             if p != path { save() }   // migrate to the current filename
             return
@@ -137,7 +299,13 @@ final class Settings {
     }
 
     func save() {
-        let dict: [String: Any] = read { ["enabled": _enabled, "friction": _friction, "min_launch_speed": _minLaunchSpeed] }
+        let dict: [String: Any] = read {
+            ["enabled": _enabled, "friction": _friction, "min_launch_speed": _minLaunchSpeed,
+             "haptics": _haptics, "haptic_strength": _hapticStrength, "haptic_step_px": _hapticStepPx,
+             "haptic_curve": _hapticCurve.rawValue, "haptic_tone": _hapticTone,
+             "haptic_glide": _hapticGlide, "haptic_drag": _hapticDrag, "haptic_scroll": _hapticScroll,
+             "haptic_thud": _hapticThud, "haptic_edge": _hapticEdge, "catch_strength": _catchStrength, "haptic_style": _hapticStyle.rawValue]
+        }
         guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys]) else { return }
         try? data.write(to: URL(fileURLWithPath: path), options: .atomic)   // a crash mid-write can't corrupt it
     }
