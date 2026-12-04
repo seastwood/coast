@@ -246,7 +246,8 @@ final class Settings {
     private var _catchStrength = 1.0
     private var _hapticStyle: DetentStyle = .push
     // Which motions play haptics, each on its own switch.
-    private var _hapticGlide = true, _hapticDrag = true, _hapticScroll = true, _hapticThud = true, _hapticEdge = true
+    private var _hapticGlide = true, _hapticDrag = true, _hapticScroll = true, _hapticThud = true
+    private var _hapticEdge = false   // off by default: the ball rolls on past edges, like a real trackball
 
     var enabled: Bool { get { read { _enabled } } set { write { _enabled = newValue } } }
     var haptics: Bool { get { read { _haptics } } set { write { _haptics = newValue } } }
