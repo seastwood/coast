@@ -39,6 +39,17 @@ final class Engine {
     // CGEventGetTimestamp's unit isn't guaranteed (mach ticks vs nanoseconds), so it is detected from
     // the first real event by comparing it to mach_absolute_time().
     private var timestampScale: Double?
+    // Haptics state. Speeds feed the catch thud; buckets count distance toward the next detent.
+    private var coastSpeed = 0.0         // current glide speed (px/s)
+    private var dragBucket = 0.0         // finger motion since the last under-finger detent
+    private var lastDragTime = 0.0
+    private var lastDragDetent = 0.0     // when the last under-finger detent was due
+    private var lastScrollDetent = 0.0
+    private var scrollBucket = 0.0
+    private var lastScrollTime = 0.0
+    private var scrollSpeed = 0.0        // speed of the latest inertial scroll event (px/s)
+    private var lastInertialScroll = 0.0
+    private var scrollFromTrackpad = false  // the current scroll gesture began under trackpad contact
 
     private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
     var isCoasting: Bool { locked { coasting } }
@@ -63,7 +74,9 @@ final class Engine {
             print("No trackpad contact detection -> coasting disabled.")
         }
 
+        // Scrolls only feed the optional scroll detents; they never affect coasting.
         let mask = (CGEventMask(1) << CGEventType.mouseMoved.rawValue) | (CGEventMask(1) << CGEventType.leftMouseDragged.rawValue)
+            | (CGEventMask(1) << CGEventType.scrollWheel.rawValue)
         guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
                                           options: .listenOnly,   // we never block real movement
                                           eventsOfInterest: mask, callback: tapCallback, userInfo: nil) else {
@@ -98,11 +111,13 @@ final class Engine {
 
     // MARK: Input
 
-    /// Multitouch frame thread: just flips state.
+    /// Multitouch frame thread: flips state, and on a touch brakes the coast (with a haptic thud for
+    /// whatever motion it caught).
     func contactFrame(fingers: Int) {
         let down = fingers > 0
+        let now = Clock.now()
         let was: Bool = locked {
-            mtLastFrame = Clock.now()   // heartbeat: proves contact detection is still alive
+            mtLastFrame = now   // heartbeat: proves contact detection is still alive
             let w = fingersDown
             fingersDown = down
             return w
@@ -110,9 +125,18 @@ final class Engine {
         if down && !was {
             // A finger just landed: brake the coast this instant, and start a brand-new stroke so
             // the next flick's velocity is measured cleanly.
+            let caught: Double = locked {
+                let glide = coasting ? coastSpeed : 0
+                let scroll = now - lastInertialScroll < Tune.hapticCatchWindow ? scrollSpeed : 0
+                coastSpeed = 0; scrollSpeed = 0; lastInertialScroll = 0; scrollBucket = 0
+                return max(glide, scroll)
+            }
             cancel.set()
             resetStroke.set()
+            log(String(format: "touch at %.3f: %@", now, caught > 0 ? "caught \(Int(caught)) px/s" : "nothing moving"))
+            if caught > 0 { multitouch.brakeThud(speedPxPerSec: caught) }
         } else if was && !down {
+            locked { dragBucket = 0; lastDragTime = 0 }
             lift.set()   // a finger just lifted: let the launcher consider a coast
         }
     }
@@ -123,6 +147,8 @@ final class Engine {
             // macOS disabled the tap: a callback timeout or (commonly) sleep/wake. Re-arm it so Coast
             // recovers without a restart, unless Coast was switched off.
             if let tap, settings.enabled { CGEvent.tapEnable(tap: tap, enable: true) }
+        case .scrollWheel:
+            recordScroll(event)
         case .mouseMoved, .leftMouseDragged:
             guard event.getIntegerValueField(.eventSourceUserData) != Tune.syntheticTag else { return }  // our own move
             // Real movement during a coast means the user is touching: the fallback brake.
@@ -138,7 +164,10 @@ final class Engine {
 
     private func record(x: Double, y: Double, dx: Double, dy: Double, timestamp: CGEventTimestamp) {
         let tp = Clock.now(), tw = Clock.wall()
-        let (slept, wasIdle): (Bool, Bool) = locked {
+        let haptics = settings.haptics && settings.hapticDrag
+        let dragStep = settings.hapticStepPx * Tune.hapticDragStep
+        let hold = settings.hapticGap * Tune.hapticHoldMargin
+        let (slept, wasIdle, detentSpeed): (Bool, Bool, Double?) = locked {
             // A sleep/wake gap: the wall clock advances through sleep but the monotonic clock is frozen,
             // so the two diverge by about the sleep's length on the first event after wake. The
             // pre-sleep buffer is then dropped: otherwise the stale flick still looks fresh and
@@ -156,13 +185,29 @@ final class Engine {
                 // Fresh start (just woke, or a finger just touched down): nothing stale to average against.
                 samples.removeAll()
                 resetStroke.clear()
+                dragBucket = 0; lastDragTime = 0
             }
             samples.append(Sample(x: x, y: y, dx: dx, dy: dy, eventTime: te, processedTime: tp, fingersDown: fingersDown))
             if samples.count > Tune.historyLen { samples.removeFirst() }
+            // Haptics: a soft detent every so often while a finger drives the pointer.
+            var detentSpeed: Double?
+            if haptics && fingersDown && !coasting && !slept {
+                let dist = hypot(dx, dy)
+                dragBucket += dist
+                // A due detent waits out the gap rather than being dropped later: fast strokes get an
+                // even beat at the fastest rate instead of an uneven one.
+                if dragBucket >= dragStep && te - lastDragDetent >= hold {
+                    dragBucket = dragBucket.truncatingRemainder(dividingBy: dragStep)
+                    lastDragDetent = te
+                    detentSpeed = dist / (lastDragTime > 0 ? max(te - lastDragTime, 1e-4) : Tune.frameDT)
+                }
+                lastDragTime = te
+            }
             lastEventTime = tp
             lastWallTime = tw
-            return (slept, wasIdle)
+            return (slept, wasIdle, detentSpeed)
         }
+        if let detentSpeed { multitouch.tick(speedPxPerSec: detentSpeed, gain: Tune.hapticDragGain) }
         // First event after an idle stretch: snap the launcher out of its slow idle tick.
         if wasIdle { lift.set() }
         if slept {
@@ -170,6 +215,42 @@ final class Engine {
             rebuildRequest.set()   // multitouch is very likely dead after a sleep this long
             log("sleep/wake gap detected -> cleared motion buffer, cancelled coast")
         }
+    }
+
+    /// Haptic detents for smooth (trackpad) scrolling, including its inertial tail.
+    private func recordScroll(_ event: CGEvent) {
+        // Mouse-wheel clicks aren't continuous; they already have their own feel.
+        // Scroll speed is also tracked for the catch thud, so it works with scroll detents switched off.
+        let detents = settings.hapticScroll
+        guard settings.haptics, detents || settings.hapticThud,
+              event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0 else { return }
+        let dist = hypot(event.getDoubleValueField(.scrollWheelEventPointDeltaAxis1),
+                         event.getDoubleValueField(.scrollWheelEventPointDeltaAxis2))
+        guard dist > 0 else { return }
+        let momentum = event.getIntegerValueField(.scrollWheelEventMomentumPhase) != 0
+        let now = Clock.now()
+        let baseStep = settings.hapticStepPx * Tune.hapticScrollStep
+        let curve = settings.hapticCurve
+        let hold = settings.hapticGap * Tune.hapticHoldMargin
+        let detent: (speed: Double, gain: Float)? = locked {
+            // A Magic Mouse scrolls smoothly too, but with no trackpad contact. A gesture belongs to
+            // the trackpad if it started under contact; its inertial tail (no contact) inherits that.
+            if !momentum { scrollFromTrackpad = fingersDown }
+            guard scrollFromTrackpad else { return nil }
+            if lastScrollTime > 0 && now - lastScrollTime > Tune.hapticScrollPause { scrollBucket = 0 }
+            let speed = dist / (lastScrollTime > 0 ? max(now - lastScrollTime, 1e-4) : Tune.frameDT)
+            lastScrollTime = now
+            // Inertial scrolling is what a landing finger can catch.
+            if fingersDown { scrollSpeed = 0; lastInertialScroll = 0 } else { scrollSpeed = speed; lastInertialScroll = now }
+            guard detents else { return nil }
+            let step = curve.effectiveStep(baseStep, speedPxPerSec: speed)
+            scrollBucket += dist
+            guard scrollBucket >= step, now - lastScrollDetent >= hold else { return nil }
+            scrollBucket = scrollBucket.truncatingRemainder(dividingBy: step)
+            lastScrollDetent = now
+            return (speed, fingersDown ? 0.65 : 0.90)   // softer under the finger, crisp in the inertial tail
+        }
+        if let detent { multitouch.tick(speedPxPerSec: detent.speed, gain: detent.gain) }
     }
 
     // MARK: Launching
@@ -205,9 +286,32 @@ final class Engine {
         let posSpeed = hypot(vx, vy), deltaSpeed = hypot(dvx, dvy)
         // Normally the two agree (event deltas ARE the accelerated motion), so a pinned position
         // under real delta motion is the capture signature.
-        let captured = deltaSpeed > Tune.captureMinDelta && posSpeed < Tune.capturePosRatio * deltaSpeed
-        if captured { vx = dvx; vy = dvy }
+        var captured = deltaSpeed > Tune.captureMinDelta && posSpeed < Tune.capturePosRatio * deltaSpeed
+        if captured {
+            vx = dvx; vy = dvy
+            // A cursor driven into a screen edge before the lift is pinned the same way, by the edge.
+            // That glide is a desktop one: it slides along the edge or bumps into it.
+            if Self.pressedIntoEdge(x: newest.x, y: newest.y, vx: dvx, vy: dvy) { captured = false }
+        }
         return Flick(vx: vx, vy: vy, age: now - newest.processedTime, touched: touched, captured: captured)
+    }
+
+    /// Whether the cursor sits on an edge of its screen and the motion pushes into that edge. A game
+    /// that grabs the mouse pins it where it was (usually mid-screen), so this rarely mistakes one.
+    private static func pressedIntoEdge(x: Double, y: Double, vx: Double, vy: Double) -> Bool {
+        // The cursor can sit right on a screen's outer bound, so look a pixel wide.
+        guard let b = screenRects().first(where: { $0.insetBy(dx: -1, dy: -1).contains(CGPoint(x: x, y: y)) })
+        else { return false }
+        let slack = 1.5
+        return (vx > 0 && x >= b.maxX - slack) || (vx < 0 && x <= b.minX + slack - 1)
+            || (vy > 0 && y >= b.maxY - slack) || (vy < 0 && y <= b.minY + slack - 1)
+    }
+
+    /// Every active display's bounds, in global (cursor) coordinates.
+    private static func screenRects() -> [CGRect] {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16), n: UInt32 = 0
+        guard CGGetActiveDisplayList(16, &ids, &n) == .success else { return [] }
+        return ids.prefix(Int(n)).map { CGDisplayBounds($0) }
     }
 
     /// Whether a lift should start a coast, and with what velocity.
@@ -270,8 +374,19 @@ final class Engine {
             options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical], reason: "Coasting the cursor")
         defer {
             ProcessInfo.processInfo.endActivity(activity)
-            locked { coasting = false }
+            locked { coasting = false; coastSpeed = 0 }
         }
+        var detentBucket = 0.0           // glide distance since the last haptic detent
+        // Haptic settings are read once per glide: the loop runs on a real-time thread with a tight CPU
+        // budget, and contended settings locks every frame can overrun it (choppy captured glides).
+        let haptics = settings.haptics && settings.hapticGlide
+        let catchable = settings.haptics && settings.hapticThud   // track speed for the catch thud
+        let edgeBumps = settings.haptics && settings.hapticEdge
+        var bumped = false
+        let screens = Self.screenRects()
+        let detentCurve = settings.hapticCurve, detentStep = settings.hapticStepPx
+        let detentHold = settings.hapticGap * Tune.hapticHoldMargin
+        var lastDetent = 0.0
         var x = Double(start.x), y = Double(start.y), vx = startVX, vy = startVY
         var carryX = 0.0, carryY = 0.0
         var frames = 1.0                 // the first tick advances one ideal frame
@@ -308,8 +423,42 @@ final class Engine {
             carryX = fx - dx; carryY = fy - dy
             // While captured the cursor is pinned: post AT the pin and let the deltas carry the motion.
             // If the capture is released mid-coast, the first real motion brakes the coast.
-            if !captured { x += vx * frames; y += vy * frames }
+            if !captured {
+                var nx = x + vx * frames, ny = y + vy * frames
+                // Screen edges, by geometry: reading the cursor back returns where the glide last asked
+                // it to go, even past the edge, so it can't show the wall. A step that leaves every
+                // screen stops at the edge of the one it's on; the axis that hit stops gliding.
+                if !screens.contains(where: { $0.contains(CGPoint(x: nx, y: ny)) }),
+                   let here = screens.first(where: { $0.insetBy(dx: -1, dy: -1).contains(CGPoint(x: x, y: y)) }) {
+                    let hitX = nx < here.minX || nx > here.maxX - 1
+                    let hitY = ny < here.minY || ny > here.maxY - 1
+                    // One bump per glide, weighted by its speed as it hit: a corner stops both axes in
+                    // turn, and two thuds that close blur into mush.
+                    if edgeBumps && !bumped && (hitX || hitY) {
+                        bumped = true
+                        multitouch.edgeBump(speedPxPerSec: hypot(vx, vy) / Tune.frameDT)
+                    }
+                    nx = min(max(nx, here.minX), here.maxX - 1)
+                    ny = min(max(ny, here.minY), here.maxY - 1)
+                    if hitX { vx = 0; carryX = 0 }
+                    if hitY { vy = 0; carryY = 0 }
+                }
+                x = nx; y = ny
+            }
             postMove(x: x, y: y, dx: Int64(dx), dy: Int64(dy))
+            let speed = hypot(vx, vy) / Tune.frameDT   // px/s
+            if catchable { locked { coastSpeed = speed } }
+            if haptics {
+                // Detents roll by like a trackball's: one per stretch of glide, spaced by the curve.
+                let stepDist = speed * Tune.frameDT * frames
+                detentBucket += stepDist
+                let step = detentCurve.effectiveStep(detentStep, speedPxPerSec: speed)
+                if detentBucket >= step && last - lastDetent >= detentHold {
+                    detentBucket = detentBucket.truncatingRemainder(dividingBy: step)
+                    lastDetent = last
+                    multitouch.tick(speedPxPerSec: speed)
+                }
+            }
             let decay = pow(settings.friction, frames)
             vx *= decay; vy *= decay
             if sleep(until: deadline) { break }

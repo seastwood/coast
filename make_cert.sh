@@ -32,7 +32,11 @@ extendedKeyUsage = critical, codeSigning
 EOF
 openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
   -keyout "$TMP/key.pem" -out "$TMP/cert.pem" -config "$TMP/cfg" 2>/dev/null
-openssl pkcs12 -export -inkey "$TMP/key.pem" -in "$TMP/cert.pem" \
+# OpenSSL 3+ encrypts .p12 files with AES by default, which macOS's `security import` can't read;
+# -legacy restores the old format. LibreSSL (/usr/bin/openssl) has no such flag and needs none.
+LEGACY=()
+openssl pkcs12 -help 2>&1 | grep -q -- -legacy && LEGACY=(-legacy)
+openssl pkcs12 -export ${LEGACY[@]+"${LEGACY[@]}"} -inkey "$TMP/key.pem" -in "$TMP/cert.pem" \
   -name "$IDENTITY" -out "$TMP/coast.p12" -passout pass:coast 2>/dev/null
 
 echo "==> Importing into a dedicated keychain (password: $KC_PASS)"
